@@ -411,6 +411,118 @@ func TestCookieMode_LogoutWithoutRefreshCookieClearsCookies(t *testing.T) {
 	assertClearedCookie(t, rec, "goauth_refresh", "/auth")
 }
 
+// tokenModeRequest builds a JSON request that asks for bearer mode with TokenModeHeader.
+func tokenModeRequest(path, body string) *http.Request {
+	req := httptest.NewRequest("POST", path, bytes.NewBufferString(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(TokenModeHeader, "token")
+	return req
+}
+
+// assertNoCookies fails when the response sets, or clears, any cookie.
+func assertNoCookies(t *testing.T, rec *httptest.ResponseRecorder) {
+	t.Helper()
+	if cookies := rec.Header().Values("Set-Cookie"); len(cookies) > 0 {
+		t.Errorf("expected no Set-Cookie in token mode, got %v", cookies)
+	}
+}
+
+// decodeTokens decodes an AuthResponse and fails unless it carries both tokens.
+func decodeTokens(t *testing.T, rec *httptest.ResponseRecorder) AuthResponse {
+	t.Helper()
+	var resp AuthResponse
+	if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+		t.Fatalf("failed to decode response: %v", err)
+	}
+	if resp.AccessToken == "" || resp.RefreshToken == "" {
+		t.Fatalf("expected both tokens in the body, got %+v", resp)
+	}
+	return resp
+}
+
+func TestCookieMode_TokenModeLoginReturnsTokensInBody(t *testing.T) {
+	a, _, tokenStore := newCookieAuth()
+	registerUser(t, a, "larry@example.com", "strongpassword123", "Larry")
+
+	rec := httptest.NewRecorder()
+	a.Routes().ServeHTTP(rec, tokenModeRequest("/auth/login", `{"email":"larry@example.com","password":"strongpassword123"}`))
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	assertNoCookies(t, rec)
+	resp := decodeTokens(t, rec)
+	if _, err := tokenStore.GetRefreshToken(context.Background(), hashToken(resp.RefreshToken)); err != nil {
+		t.Errorf("expected the body's refresh token in the store: %v", err)
+	}
+
+	protected := a.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	req := httptest.NewRequest("GET", "/me", nil)
+	req.Header.Set("Authorization", "Bearer "+resp.AccessToken)
+	meRec := httptest.NewRecorder()
+	protected.ServeHTTP(meRec, req)
+	if meRec.Code != http.StatusOK {
+		t.Errorf("expected the body's access token to pass Middleware, got %d: %s", meRec.Code, meRec.Body.String())
+	}
+}
+
+func TestCookieMode_TokenModeRefreshAndLogoutUseTheBody(t *testing.T) {
+	a, _, tokenStore := newCookieAuth()
+	registerUser(t, a, "larry@example.com", "strongpassword123", "Larry")
+	loginRec := httptest.NewRecorder()
+	a.Routes().ServeHTTP(loginRec, tokenModeRequest("/auth/login", `{"email":"larry@example.com","password":"strongpassword123"}`))
+	login := decodeTokens(t, loginRec)
+
+	refreshRec := httptest.NewRecorder()
+	a.Routes().ServeHTTP(refreshRec, tokenModeRequest("/auth/refresh", `{"refresh_token":"`+login.RefreshToken+`"}`))
+	if refreshRec.Code != http.StatusOK {
+		t.Fatalf("refresh: expected 200, got %d: %s", refreshRec.Code, refreshRec.Body.String())
+	}
+	assertNoCookies(t, refreshRec)
+	refreshed := decodeTokens(t, refreshRec)
+	if refreshed.RefreshToken == login.RefreshToken {
+		t.Error("expected the refresh token to rotate")
+	}
+
+	logoutRec := httptest.NewRecorder()
+	a.Routes().ServeHTTP(logoutRec, tokenModeRequest("/auth/logout", `{"refresh_token":"`+refreshed.RefreshToken+`"}`))
+	if logoutRec.Code != http.StatusNoContent {
+		t.Fatalf("logout: expected 204, got %d: %s", logoutRec.Code, logoutRec.Body.String())
+	}
+	assertNoCookies(t, logoutRec)
+	stored, err := tokenStore.GetRefreshToken(context.Background(), hashToken(refreshed.RefreshToken))
+	if err != nil {
+		t.Fatalf("expected the refresh token in the store: %v", err)
+	}
+	if stored.RevokedAt == nil {
+		t.Error("expected logout to revoke the refresh token")
+	}
+}
+
+func TestCookieMode_TokenModeRefreshIgnoresTheRefreshCookie(t *testing.T) {
+	a, _, _ := newCookieAuth()
+	refresh := findCookie(t, loginUser(t, a), "goauth_refresh")
+
+	req := tokenModeRequest("/auth/refresh", `{}`)
+	req.AddCookie(&http.Cookie{Name: "goauth_refresh", Value: refresh.Value})
+	rec := httptest.NewRecorder()
+	a.Routes().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400, got %d: %s", rec.Code, rec.Body.String())
+	}
+	assertNoCookies(t, rec)
+	var body map[string]any
+	if err := json.NewDecoder(rec.Body).Decode(&body); err != nil {
+		t.Fatalf("failed to decode response: %v", err)
+	}
+	if _, ok := body["refresh_token"]; ok {
+		t.Error("expected no refresh_token in the body: the cookie must never come back readable")
+	}
+}
+
 func TestCookieMode_ConfiguredNamesAndPath(t *testing.T) {
 	a := New(Config{
 		UserStore:         &memoryUserStore{},

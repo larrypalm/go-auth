@@ -2,6 +2,18 @@ package goauth
 
 import "net/http"
 
+// TokenModeHeader is the request header a client sends in cookie mode to get bearer mode
+// for that one request. A native app that keeps its own tokens sends "X-Auth-Mode: token"
+// on login, refresh and logout. The tokens then travel in the JSON bodies and no cookie is
+// set, read or cleared, so a page script can never turn the refresh cookie into a token.
+const TokenModeHeader = "X-Auth-Mode"
+
+// usesCookies reports whether r gets the cookie behavior: cookie mode is on and r does not
+// ask for tokens with TokenModeHeader.
+func (a *Auth) usesCookies(r *http.Request) bool {
+	return a.config.CookieMode && r.Header.Get(TokenModeHeader) != "token"
+}
+
 // setAuthCookies sets both tokens as httpOnly cookies. The refresh cookie's path
 // covers only the routes that read it, /auth/refresh and /auth/logout.
 func (a *Auth) setAuthCookies(w http.ResponseWriter, accessToken, refreshToken string) {
