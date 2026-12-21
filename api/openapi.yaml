@@ -8,7 +8,8 @@ info:
     goauth_access (path /) and goauth_refresh (path /auth) and return only the user. Every route
     then answers an unsafe cross-origin request with 403 and the error code cross_origin.
     The schemas describe bearer mode, the default. Each operation's description says what
-    changes in cookie mode.
+    changes in cookie mode. In cookie mode, a request with the header X-Auth-Mode: token
+    works as in bearer mode, for native apps that keep their own tokens.
 servers:
   - url: http://localhost:8080
     description: Local development

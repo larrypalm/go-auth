@@ -85,7 +85,7 @@ func (a *Auth) handleRegister(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// No email verification — issue tokens immediately.
-	a.respondWithTokens(r.Context(), w, http.StatusCreated, user)
+	a.respondWithTokens(w, r, http.StatusCreated, user)
 }
 
 func (a *Auth) handleVerifyEmail(w http.ResponseWriter, r *http.Request) {
@@ -131,7 +131,7 @@ func (a *Auth) handleVerifyEmail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	a.respondWithTokens(r.Context(), w, http.StatusOK, user)
+	a.respondWithTokens(w, r, http.StatusOK, user)
 }
 
 func (a *Auth) handleLogin(w http.ResponseWriter, r *http.Request) {
@@ -160,12 +160,12 @@ func (a *Auth) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	a.respondWithTokens(r.Context(), w, http.StatusOK, user)
+	a.respondWithTokens(w, r, http.StatusOK, user)
 }
 
 func (a *Auth) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	var refreshToken string
-	if a.config.CookieMode {
+	if a.usesCookies(r) {
 		refreshToken = cookieValue(r, a.config.RefreshCookieName)
 		if refreshToken == "" {
 			writeError(w, http.StatusUnauthorized, "missing_token", "Refresh token cookie is required")
@@ -230,12 +230,12 @@ func (a *Auth) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Issue new token pair
-	a.respondWithTokens(r.Context(), w, http.StatusOK, user)
+	a.respondWithTokens(w, r, http.StatusOK, user)
 }
 
 func (a *Auth) handleLogout(w http.ResponseWriter, r *http.Request) {
 	var refreshToken string
-	if a.config.CookieMode {
+	if a.usesCookies(r) {
 		// Clear the cookies even when there is no token to revoke, so the browser always ends logged out.
 		a.clearAuthCookies(w)
 		refreshToken = cookieValue(r, a.config.RefreshCookieName)
@@ -310,7 +310,7 @@ func (a *Auth) handleOAuth(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "internal", "Failed to load user")
 			return
 		}
-		a.respondWithTokens(ctx, w, http.StatusOK, user)
+		a.respondWithTokens(w, r, http.StatusOK, user)
 		return
 	}
 	if !errors.Is(err, ErrOAuthLinkNotFound) {
@@ -327,7 +327,7 @@ func (a *Auth) handleOAuth(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusInternalServerError, "internal", "Failed to create OAuth link")
 				return
 			}
-			a.respondWithTokens(ctx, w, http.StatusOK, user)
+			a.respondWithTokens(w, r, http.StatusOK, user)
 			return
 		}
 		if !errors.Is(err, ErrUserNotFound) {
@@ -372,7 +372,7 @@ func (a *Auth) handleOAuth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	a.respondWithTokens(ctx, w, http.StatusCreated, user)
+	a.respondWithTokens(w, r, http.StatusCreated, user)
 }
 
 // createOAuthLink is a convenience method for creating an OAuth link.
@@ -387,8 +387,10 @@ func (a *Auth) createOAuthLink(ctx context.Context, userID uuid.UUID, provider s
 	})
 }
 
-// respondWithTokens generates an access + refresh token pair and writes the AuthResponse.
-func (a *Auth) respondWithTokens(ctx context.Context, w http.ResponseWriter, status int, user User) {
+// respondWithTokens generates an access + refresh token pair and writes the AuthResponse,
+// as cookies or in the body depending on how r asked.
+func (a *Auth) respondWithTokens(w http.ResponseWriter, r *http.Request, status int, user User) {
+	ctx := r.Context()
 	accessToken, err := a.generateAccessToken(user)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal", "Failed to generate access token")
@@ -412,7 +414,7 @@ func (a *Auth) respondWithTokens(ctx context.Context, w http.ResponseWriter, sta
 		return
 	}
 
-	if a.config.CookieMode {
+	if a.usesCookies(r) {
 		a.setAuthCookies(w, accessToken, rawRefresh)
 		writeJSON(w, status, AuthResponse{User: user})
 		return
