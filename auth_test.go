@@ -883,6 +883,47 @@ func TestRefresh_TokenLookup(t *testing.T) {
 	}
 }
 
+// lookupErrUserStore fails GetUserByID with err while err is set.
+type lookupErrUserStore struct {
+	*memoryUserStore
+	err error
+}
+
+func (s *lookupErrUserStore) GetUserByID(ctx context.Context, id uuid.UUID) (User, error) {
+	if s.err != nil {
+		return User{}, s.err
+	}
+	return s.memoryUserStore.GetUserByID(ctx, id)
+}
+
+func TestRefresh_UserLookup(t *testing.T) {
+	userStore := &lookupErrUserStore{memoryUserStore: &memoryUserStore{}}
+	a := New(Config{
+		UserStore:  userStore,
+		TokenStore: &memoryTokenStore{},
+		JWTSecret:  "test-secret-key",
+		AccessTTL:  15 * time.Minute,
+		RefreshTTL: 30 * 24 * time.Hour,
+	})
+	regResp := registerUser(t, a, "larry@example.com", "strongpassword123", "Larry")
+
+	userStore.err = errors.New("connection refused")
+	if rec := refresh(a, regResp.RefreshToken); rec.Code != http.StatusInternalServerError || errorCode(rec) != "internal" {
+		t.Errorf("failing store: expected 500 internal, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	userStore.err = nil
+	rec := refresh(a, regResp.RefreshToken)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("same token once the store works: expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	userStore.err = ErrUserNotFound
+	if rec := refresh(a, decodeTokens(t, rec).RefreshToken); rec.Code != http.StatusUnauthorized || errorCode(rec) != "invalid_token" {
+		t.Errorf("missing user: expected 401 invalid_token, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
 // --- Middleware tests ---
 
 // protectedHandler is a dummy handler that returns the user from context.
