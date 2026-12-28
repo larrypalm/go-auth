@@ -192,7 +192,11 @@ func (a *Auth) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	tokenHash := hashToken(refreshToken)
 	stored, err := a.config.TokenStore.GetRefreshToken(r.Context(), tokenHash)
 	if err != nil {
-		writeError(w, http.StatusUnauthorized, "invalid_token", "Invalid refresh token")
+		if errors.Is(err, ErrTokenNotFound) {
+			writeError(w, http.StatusUnauthorized, "invalid_token", "Invalid refresh token")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "internal", "Failed to look up refresh token")
 		return
 	}
 
