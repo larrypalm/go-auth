@@ -99,6 +99,14 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: >
+            The store failed. The refresh token is still valid if the failure came before it
+            was revoked, so the client should keep the session and try again.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /auth/logout:
     post:
