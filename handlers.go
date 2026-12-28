@@ -212,7 +212,6 @@ func (a *Auth) handleRefresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Look up the user before revoking the token, so a failed lookup doesn't use it up.
 	user, err := a.config.UserStore.GetUserByID(r.Context(), stored.UserID)
 	if err != nil {
 		if errors.Is(err, ErrUserNotFound) {

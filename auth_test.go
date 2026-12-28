@@ -844,7 +844,6 @@ func TestRefresh_TokenGoneBeforeConsumeIsInvalid(t *testing.T) {
 	}
 }
 
-// lookupErrTokenStore fails GetRefreshToken with err while err is set.
 type lookupErrTokenStore struct {
 	*memoryTokenStore
 	err error
@@ -883,7 +882,6 @@ func TestRefresh_TokenLookup(t *testing.T) {
 	}
 }
 
-// lookupErrUserStore fails GetUserByID with err while err is set.
 type lookupErrUserStore struct {
 	*memoryUserStore
 	err error
