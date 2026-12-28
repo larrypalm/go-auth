@@ -844,6 +844,45 @@ func TestRefresh_TokenGoneBeforeConsumeIsInvalid(t *testing.T) {
 	}
 }
 
+// lookupErrTokenStore fails GetRefreshToken with err while err is set.
+type lookupErrTokenStore struct {
+	*memoryTokenStore
+	err error
+}
+
+func (s *lookupErrTokenStore) GetRefreshToken(ctx context.Context, tokenHash string) (RefreshToken, error) {
+	if s.err != nil {
+		return RefreshToken{}, s.err
+	}
+	return s.memoryTokenStore.GetRefreshToken(ctx, tokenHash)
+}
+
+func TestRefresh_TokenLookup(t *testing.T) {
+	tokenStore := &lookupErrTokenStore{memoryTokenStore: &memoryTokenStore{}}
+	a := New(Config{
+		UserStore:  &memoryUserStore{},
+		TokenStore: tokenStore,
+		JWTSecret:  "test-secret-key",
+		AccessTTL:  15 * time.Minute,
+		RefreshTTL: 30 * 24 * time.Hour,
+	})
+	regResp := registerUser(t, a, "larry@example.com", "strongpassword123", "Larry")
+
+	if rec := refresh(a, "no-such-token"); rec.Code != http.StatusUnauthorized || errorCode(rec) != "invalid_token" {
+		t.Errorf("missing token: expected 401 invalid_token, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	tokenStore.err = errors.New("connection refused")
+	if rec := refresh(a, regResp.RefreshToken); rec.Code != http.StatusInternalServerError || errorCode(rec) != "internal" {
+		t.Errorf("failing store: expected 500 internal, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	tokenStore.err = nil
+	if rec := refresh(a, regResp.RefreshToken); rec.Code != http.StatusOK {
+		t.Errorf("same token once the store works: expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
 // --- Middleware tests ---
 
 // protectedHandler is a dummy handler that returns the user from context.
