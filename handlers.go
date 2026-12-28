@@ -192,7 +192,11 @@ func (a *Auth) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	tokenHash := hashToken(refreshToken)
 	stored, err := a.config.TokenStore.GetRefreshToken(r.Context(), tokenHash)
 	if err != nil {
-		writeError(w, http.StatusUnauthorized, "invalid_token", "Invalid refresh token")
+		if errors.Is(err, ErrTokenNotFound) {
+			writeError(w, http.StatusUnauthorized, "invalid_token", "Invalid refresh token")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "internal", "Failed to look up refresh token")
 		return
 	}
 
@@ -208,6 +212,16 @@ func (a *Auth) handleRefresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	user, err := a.config.UserStore.GetUserByID(r.Context(), stored.UserID)
+	if err != nil {
+		if errors.Is(err, ErrUserNotFound) {
+			writeError(w, http.StatusUnauthorized, "invalid_token", "User not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "internal", "Failed to look up user")
+		return
+	}
+
 	// Revoke the old refresh token (rotation — each token is single-use). Only the request
 	// whose revoke succeeds gets a new pair, so two refreshes at once give one session.
 	if err := a.config.TokenStore.ConsumeRefreshToken(r.Context(), tokenHash); err != nil {
@@ -219,13 +233,6 @@ func (a *Auth) handleRefresh(w http.ResponseWriter, r *http.Request) {
 		default:
 			writeError(w, http.StatusInternalServerError, "internal", "Failed to revoke old token")
 		}
-		return
-	}
-
-	// Look up the user
-	user, err := a.config.UserStore.GetUserByID(r.Context(), stored.UserID)
-	if err != nil {
-		writeError(w, http.StatusUnauthorized, "invalid_token", "User not found")
 		return
 	}
 

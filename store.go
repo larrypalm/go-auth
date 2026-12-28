@@ -31,7 +31,11 @@ type RefreshToken struct {
 type UserStore interface {
 	CreateUser(ctx context.Context, email, passwordHash, name string) (User, error)
 	GetUserByEmail(ctx context.Context, email string) (User, error)
+
+	// GetUserByID must return ErrUserNotFound when there is no such user. Refresh answers 401
+	// for that error and 500 for any other error, such as sql.ErrNoRows.
 	GetUserByID(ctx context.Context, id uuid.UUID) (User, error)
+
 	GetUsersByIDs(ctx context.Context, ids []uuid.UUID) ([]User, error)
 	UpdatePassword(ctx context.Context, userID uuid.UUID, passwordHash string) error
 	VerifyEmail(ctx context.Context, userID uuid.UUID) error
@@ -40,7 +44,11 @@ type UserStore interface {
 // TokenStore is what the consuming app must implement to provide refresh token persistence.
 type TokenStore interface {
 	SaveRefreshToken(ctx context.Context, token RefreshToken) error
+
+	// GetRefreshToken must return ErrTokenNotFound when there is no such token. Refresh answers
+	// 401 for that error and 500 for any other error, such as sql.ErrNoRows.
 	GetRefreshToken(ctx context.Context, tokenHash string) (RefreshToken, error)
+
 	RevokeRefreshToken(ctx context.Context, tokenHash string) error
 	RevokeAllRefreshTokens(ctx context.Context, userID uuid.UUID) error
 
