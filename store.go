@@ -37,6 +37,10 @@ type UserStore interface {
 	GetUserByID(ctx context.Context, id uuid.UUID) (User, error)
 
 	GetUsersByIDs(ctx context.Context, ids []uuid.UUID) ([]User, error)
+
+	// UpdatePassword should also revoke the user's refresh tokens, in the same transaction. A
+	// password reset revokes them again in a separate step, but a refresh between the two steps
+	// can keep its session, and a failure there leaves every session as it was.
 	UpdatePassword(ctx context.Context, userID uuid.UUID, passwordHash string) error
 	VerifyEmail(ctx context.Context, userID uuid.UUID) error
 }

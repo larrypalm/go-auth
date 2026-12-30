@@ -113,9 +113,11 @@ var emailOrToken = regexp.MustCompile(`[^\s"<>()=&?/:,;]+(?:@|%40)[^\s"<>()=&?/:
 
 // redact takes the requested address, and any other address or token, out of an error's text before
 // it's logged. A store's or a mail service's error often quotes the address it failed on, and the
-// requested one can be anything a person typed.
+// requested one can be anything a person typed, which many apps lowercase.
 func redact(text, requested string) string {
-	return emailOrToken.ReplaceAllString(strings.ReplaceAll(text, requested, "[redacted]"), "[redacted]")
+	const redacted = "[redacted]"
+	text = strings.NewReplacer(requested, redacted, strings.ToLower(requested), redacted).Replace(text)
+	return emailOrToken.ReplaceAllString(text, redacted)
 }
 
 // handlePasswordResetCheck tells whether a reset token can still set a password, without spending it.
@@ -186,21 +188,25 @@ func (a *Auth) handlePasswordResetConfirm(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	// A person whose connection drops from here on still gets the new password and loses the old
+	// sessions. Stopping halfway would leave a spent token with one of them undone.
+	ctx := context.WithoutCancel(r.Context())
+
 	// Mark token as used before saving the password. Only the request whose mark succeeds saves
 	// one, so two confirms at once with the same token set one password.
-	if err := a.config.ResetTokenStore.MarkResetTokenUsed(r.Context(), hashToken(req.Token)); err != nil {
+	if err := a.config.ResetTokenStore.MarkResetTokenUsed(ctx, hashToken(req.Token)); err != nil {
 		writeResetTokenError(w, err, "Failed to mark token as used")
 		return
 	}
 
 	// Update password.
-	if err := a.config.UserStore.UpdatePassword(r.Context(), stored.UserID, hash); err != nil {
+	if err := a.config.UserStore.UpdatePassword(ctx, stored.UserID, hash); err != nil {
 		writeError(w, http.StatusInternalServerError, "internal", "Failed to update password")
 		return
 	}
 
 	// Revoke all refresh tokens for this user (force re-login on all devices).
-	if err := a.config.TokenStore.RevokeAllRefreshTokens(r.Context(), stored.UserID); err != nil {
+	if err := a.config.TokenStore.RevokeAllRefreshTokens(ctx, stored.UserID); err != nil {
 		writeError(w, http.StatusInternalServerError, "internal", "Failed to revoke sessions")
 		return
 	}

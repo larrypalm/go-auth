@@ -160,7 +160,9 @@ func (a *Auth) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	a.respondWithTokens(w, r, http.StatusOK, user)
+	a.respondWithSession(w, r, user, func() (User, error) {
+		return a.config.UserStore.GetUserByEmail(r.Context(), req.Email)
+	}, ErrorDetail{"invalid_credentials", "Invalid email or password"})
 }
 
 func (a *Auth) handleRefresh(w http.ResponseWriter, r *http.Request) {
@@ -237,7 +239,9 @@ func (a *Auth) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Issue new token pair
-	a.respondWithTokens(w, r, http.StatusOK, user)
+	a.respondWithSession(w, r, user, func() (User, error) {
+		return a.config.UserStore.GetUserByID(r.Context(), stored.UserID)
+	}, ErrorDetail{"token_revoked", "Refresh token has been revoked"})
 }
 
 func (a *Auth) handleLogout(w http.ResponseWriter, r *http.Request) {
@@ -394,23 +398,53 @@ func (a *Auth) createOAuthLink(ctx context.Context, userID uuid.UUID, provider s
 	})
 }
 
+// respondWithSession is respondWithTokens for a user who may get a new password at the same moment.
+// A password reset revokes the refresh tokens it finds, so it misses one that is saved right after.
+// Loading the user again once the token is saved closes that gap: either the reset saw the token,
+// or the password has changed here, and then the answer is 401 with changed. reload has to load the
+// user the same way as before, because a store may leave PasswordHash out of one of its lookups.
+func (a *Auth) respondWithSession(w http.ResponseWriter, r *http.Request, user User, reload func() (User, error), changed ErrorDetail) {
+	accessToken, rawRefresh, ok := a.issueTokens(w, r, user)
+	if !ok {
+		return
+	}
+	current, err := reload()
+	if err != nil && !errors.Is(err, ErrUserNotFound) {
+		writeError(w, http.StatusInternalServerError, "internal", "Failed to look up user")
+		return
+	}
+	if err != nil || current.PasswordHash != user.PasswordHash {
+		_ = a.config.TokenStore.RevokeRefreshToken(r.Context(), hashToken(rawRefresh))
+		writeError(w, http.StatusUnauthorized, changed.Code, changed.Message)
+		return
+	}
+	a.writeTokens(w, r, http.StatusOK, user, accessToken, rawRefresh)
+}
+
 // respondWithTokens generates an access + refresh token pair and writes the AuthResponse,
 // as cookies or in the body depending on how r asked.
 func (a *Auth) respondWithTokens(w http.ResponseWriter, r *http.Request, status int, user User) {
-	ctx := r.Context()
+	if accessToken, rawRefresh, ok := a.issueTokens(w, r, user); ok {
+		a.writeTokens(w, r, status, user, accessToken, rawRefresh)
+	}
+}
+
+// issueTokens generates an access + refresh token pair and saves the refresh token.
+// When it fails it has already written the error, and ok is false.
+func (a *Auth) issueTokens(w http.ResponseWriter, r *http.Request, user User) (accessToken, rawRefresh string, ok bool) {
 	accessToken, err := a.generateAccessToken(user)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal", "Failed to generate access token")
-		return
+		return "", "", false
 	}
 
 	rawRefresh, refreshHash, err := generateRefreshToken()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal", "Failed to generate refresh token")
-		return
+		return "", "", false
 	}
 
-	err = a.config.TokenStore.SaveRefreshToken(ctx, RefreshToken{
+	err = a.config.TokenStore.SaveRefreshToken(r.Context(), RefreshToken{
 		TokenHash: refreshHash,
 		UserID:    user.ID,
 		ExpiresAt: time.Now().Add(a.config.RefreshTTL),
@@ -418,9 +452,12 @@ func (a *Auth) respondWithTokens(w http.ResponseWriter, r *http.Request, status 
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal", "Failed to save refresh token")
-		return
+		return "", "", false
 	}
+	return accessToken, rawRefresh, true
+}
 
+func (a *Auth) writeTokens(w http.ResponseWriter, r *http.Request, status int, user User, accessToken, rawRefresh string) {
 	if a.usesCookies(r) {
 		a.setAuthCookies(w, accessToken, rawRefresh)
 		writeJSON(w, status, AuthResponse{User: user})
