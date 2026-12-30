@@ -73,7 +73,14 @@ type ResetToken struct {
 type ResetTokenStore interface {
 	CreateResetToken(ctx context.Context, token ResetToken) error
 	GetResetToken(ctx context.Context, tokenHash string) (ResetToken, error)
+
+	// MarkResetTokenUsed marks the token only if it is still unused, checking and marking in one
+	// atomic step, so two confirms with the same token can't both set a password. It returns
+	// ErrResetTokenUsed when no unused token matched. In SQL that is
+	// UPDATE ... SET used_at = now() WHERE token_hash = $1 AND used_at IS NULL
+	// and ErrResetTokenUsed when it affects no rows.
 	MarkResetTokenUsed(ctx context.Context, tokenHash string) error
+
 	HasRecentResetToken(ctx context.Context, userID uuid.UUID, window time.Duration) (bool, error)
 }
 

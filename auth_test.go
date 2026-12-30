@@ -207,13 +207,13 @@ func (s *memoryResetTokenStore) MarkResetTokenUsed(ctx context.Context, tokenHas
 	defer s.mu.Unlock()
 
 	for i, t := range s.tokens {
-		if t.TokenHash == tokenHash {
+		if t.TokenHash == tokenHash && t.UsedAt == nil {
 			now := time.Now()
 			s.tokens[i].UsedAt = &now
 			return nil
 		}
 	}
-	return ErrResetTokenNotFound
+	return ErrResetTokenUsed
 }
 
 func (s *memoryResetTokenStore) HasRecentResetToken(ctx context.Context, userID uuid.UUID, window time.Duration) (bool, error) {

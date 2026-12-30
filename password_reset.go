@@ -1,6 +1,7 @@
 package goauth
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -93,27 +94,9 @@ func (a *Auth) handlePasswordResetConfirm(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// Look up token by hash.
-	tokenHash := hashToken(req.Token)
-	stored, err := a.config.ResetTokenStore.GetResetToken(r.Context(), tokenHash)
+	stored, err := a.usableResetToken(r.Context(), req.Token)
 	if err != nil {
-		if errors.Is(err, ErrResetTokenNotFound) {
-			writeError(w, http.StatusGone, "invalid_token", "Reset token is invalid, expired, or already used")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "internal", "Failed to validate token")
-		return
-	}
-
-	// Check if already used.
-	if stored.UsedAt != nil {
-		writeError(w, http.StatusGone, "token_used", "Reset token is invalid, expired, or already used")
-		return
-	}
-
-	// Check if expired.
-	if time.Now().After(stored.ExpiresAt) {
-		writeError(w, http.StatusGone, "token_expired", "Reset token is invalid, expired, or already used")
+		writeResetTokenError(w, err, "Failed to validate token")
 		return
 	}
 
@@ -124,15 +107,16 @@ func (a *Auth) handlePasswordResetConfirm(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// Update password.
-	if err := a.config.UserStore.UpdatePassword(r.Context(), stored.UserID, hash); err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", "Failed to update password")
+	// Mark token as used before saving the password. Only the request whose mark succeeds saves
+	// one, so two confirms at once with the same token set one password.
+	if err := a.config.ResetTokenStore.MarkResetTokenUsed(r.Context(), hashToken(req.Token)); err != nil {
+		writeResetTokenError(w, err, "Failed to mark token as used")
 		return
 	}
 
-	// Mark token as used.
-	if err := a.config.ResetTokenStore.MarkResetTokenUsed(r.Context(), tokenHash); err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", "Failed to mark token as used")
+	// Update password.
+	if err := a.config.UserStore.UpdatePassword(r.Context(), stored.UserID, hash); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "Failed to update password")
 		return
 	}
 
@@ -145,4 +129,39 @@ func (a *Auth) handlePasswordResetConfirm(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, map[string]string{
 		"message": "Password has been reset successfully.",
 	})
+}
+
+// usableResetToken returns the stored token for a raw reset token that can still set a password.
+// It returns ErrResetTokenNotFound, ErrResetTokenUsed or ErrResetTokenExpired for one that can't,
+// and any other error when the store failed.
+func (a *Auth) usableResetToken(ctx context.Context, raw string) (ResetToken, error) {
+	stored, err := a.config.ResetTokenStore.GetResetToken(ctx, hashToken(raw))
+	if err != nil {
+		return ResetToken{}, err
+	}
+	if stored.UsedAt != nil {
+		return ResetToken{}, ErrResetTokenUsed
+	}
+	if time.Now().After(stored.ExpiresAt) {
+		return ResetToken{}, ErrResetTokenExpired
+	}
+	return stored, nil
+}
+
+// writeResetTokenError answers 410 when the token can't be used and 500 with internalMessage for
+// any other error.
+func writeResetTokenError(w http.ResponseWriter, err error, internalMessage string) {
+	var code string
+	switch {
+	case errors.Is(err, ErrResetTokenNotFound):
+		code = "invalid_token"
+	case errors.Is(err, ErrResetTokenUsed):
+		code = "token_used"
+	case errors.Is(err, ErrResetTokenExpired):
+		code = "token_expired"
+	default:
+		writeError(w, http.StatusInternalServerError, "internal", internalMessage)
+		return
+	}
+	writeError(w, http.StatusGone, code, "Reset token is invalid, expired, or already used")
 }
