@@ -1,8 +1,10 @@
 package goauth
 
 import (
+	"bytes"
 	"context"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/google/uuid"
@@ -125,5 +127,58 @@ func TestSession_StoreThatReturnsTheHashOnlyByEmailStillWorks(t *testing.T) {
 	}
 	if rec := refresh(a, session.RefreshToken); rec.Code != http.StatusOK {
 		t.Errorf("refresh: expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+// cancelOnMarkStore cancels the request while its reset token is marked as used, as when the
+// person's connection drops there.
+type cancelOnMarkStore struct {
+	*memoryResetTokenStore
+	cancel context.CancelFunc
+}
+
+func (s *cancelOnMarkStore) MarkResetTokenUsed(ctx context.Context, tokenHash string) error {
+	s.cancel()
+	return s.memoryResetTokenStore.MarkResetTokenUsed(ctx, tokenHash)
+}
+
+// ctxUserStore and ctxTokenStore fail once the context has ended, as a database does.
+type ctxUserStore struct{ *memoryUserStore }
+
+func (s ctxUserStore) UpdatePassword(ctx context.Context, userID uuid.UUID, passwordHash string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.memoryUserStore.UpdatePassword(ctx, userID, passwordHash)
+}
+
+type ctxTokenStore struct{ *memoryTokenStore }
+
+func (s ctxTokenStore) RevokeAllRefreshTokens(ctx context.Context, userID uuid.UUID) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.memoryTokenStore.RevokeAllRefreshTokens(ctx, userID)
+}
+
+func TestPasswordResetConfirm_FinishesWhenTheConnectionDropsAfterTheTokenIsSpent(t *testing.T) {
+	useMinPasswordCost(t)
+	a, users, tokens, resets, _ := newTestAuthWithReset()
+	session := registerUser(t, a, "larry@example.com", "strongpassword123", "Larry")
+	raw := saveResetToken(t, resets, session.User)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	a.config.ResetTokenStore = &cancelOnMarkStore{memoryResetTokenStore: resets, cancel: cancel}
+	a.config.UserStore, a.config.TokenStore = ctxUserStore{users}, ctxTokenStore{tokens}
+
+	body := bytes.NewBufferString(`{"token":"` + raw + `","password":"newstrongpassword456"}`)
+	req := httptest.NewRequest("POST", "/auth/password-reset/confirm", body).WithContext(ctx)
+	a.Routes().ServeHTTP(httptest.NewRecorder(), req)
+
+	if rec := login(a, "larry@example.com", "newstrongpassword456"); rec.Code != http.StatusOK {
+		t.Errorf("login with the new password: expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := refresh(a, session.RefreshToken); rec.Code != http.StatusUnauthorized {
+		t.Errorf("refresh of the old session: expected 401, got %d", rec.Code)
 	}
 }

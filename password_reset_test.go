@@ -269,6 +269,21 @@ func TestPasswordResetRequest_LogsAFailureOnceWithoutTheAddressOrTheToken(t *tes
 	}
 }
 
+func TestPasswordResetRequest_LogHidesAllOfAnAddressTheAppLowercased(t *testing.T) {
+	logs := captureLog(t)
+	a, _, _, _, _ := newTestAuthWithReset()
+	a.config.ResetUnknownEmail = func(_ context.Context, email string) error {
+		return errors.New("invalid to: " + strings.ToLower(email))
+	}
+
+	postReset(a, "request", `{"email":"Nobody=Home@Example.com"}`)
+	a.Wait()
+
+	if got := logs.String(); !strings.Contains(got, "invalid to: [redacted]") {
+		t.Errorf("expected the whole address to be redacted, got %q", got)
+	}
+}
+
 func assertNoAddressOrToken(t *testing.T, logs, email string) {
 	t.Helper()
 	lower := strings.ToLower(logs)
