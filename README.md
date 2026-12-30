@@ -172,6 +172,8 @@ WHERE token_hash = $1 AND used_at IS NULL;
 
 A store written for v0.5.1 or earlier still compiles, so check that its `MarkResetTokenUsed` has the `used_at IS NULL` condition. Confirm spends the token before it saves the password. If the save fails, the person has to ask for a new link.
 
+Let your `UpdatePassword` revoke the user's refresh tokens in the same transaction. Confirm calls `RevokeAllRefreshTokens` after it, but a refresh between the two steps can keep its session, and a failure there leaves every session as it was. Login and refresh load the user again after they save a new refresh token, and answer 401 if the password has changed.
+
 `/auth/password-reset/request` gives the same answer for every address, and it answers before it looks the address up. Neither the answer nor its timing tells whether the address has an account. The lookup and the email run in the background, with a context that outlives the request and ends after 30 seconds. go-auth logs an error or a panic there with the standard `log` package and removes email addresses and tokens from the text.
 
 Call `Wait` after `http.Server.Shutdown`, so the app doesn't exit before the last email is sent. In tests, call it before you check what was sent.
