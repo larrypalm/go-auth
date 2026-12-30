@@ -109,6 +109,7 @@ func (a *Auth) Routes() http.Handler {
 	mux.HandleFunc("POST /auth/logout", a.handleLogout)
 	if a.config.ResetTokenStore != nil && a.config.PasswordResetSender != nil {
 		mux.HandleFunc("POST /auth/password-reset/request", a.handlePasswordResetRequest)
+		mux.HandleFunc("POST /auth/password-reset/check", a.handlePasswordResetCheck)
 		mux.HandleFunc("POST /auth/password-reset/confirm", a.handlePasswordResetConfirm)
 	}
 	if a.config.EmailVerificationTokenStore != nil && a.config.EmailVerificationSender != nil {

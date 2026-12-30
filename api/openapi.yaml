@@ -165,6 +165,49 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+  /auth/password-reset/check:
+    post:
+      summary: Check a password reset token
+      description: >
+        Tells whether the token from the email link can still set a password, and for which
+        account, so an app can show a dead link before the user types a password.
+        Changes nothing. The token stays usable.
+      operationId: checkPasswordReset
+      tags: [Auth]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PasswordResetCheck"
+      responses:
+        "200":
+          description: Token can be used
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PasswordResetCheckResponse"
+        "400":
+          description: Missing token or invalid JSON
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "410":
+          description: >
+            The token can't be used. The error code is token_used, token_expired or
+            invalid_token. invalid_token also covers a token whose account is gone.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: The store failed. The token may still be usable, so the client can try again.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
   /auth/password-reset/confirm:
     post:
       summary: Confirm password reset
@@ -346,6 +389,23 @@ components:
         message:
           type: string
           example: "If an account with that email exists, a reset link has been sent."
+
+    PasswordResetCheck:
+      type: object
+      required: [token]
+      properties:
+        token:
+          type: string
+          description: Raw reset token from the email link
+
+    PasswordResetCheckResponse:
+      type: object
+      required: [email]
+      properties:
+        email:
+          type: string
+          format: email
+          description: Email of the account the token belongs to
 
     PasswordResetConfirm:
       type: object

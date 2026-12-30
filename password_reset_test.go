@@ -56,7 +56,15 @@ type errResetTokenStore struct {
 	*memoryResetTokenStore
 	recentErr error
 	createErr error
+	getErr    error
 	markErr   error
+}
+
+func (s *errResetTokenStore) GetResetToken(ctx context.Context, tokenHash string) (ResetToken, error) {
+	if s.getErr != nil {
+		return ResetToken{}, s.getErr
+	}
+	return s.memoryResetTokenStore.GetResetToken(ctx, tokenHash)
 }
 
 func (s *errResetTokenStore) HasRecentResetToken(ctx context.Context, userID uuid.UUID, window time.Duration) (bool, error) {
@@ -385,5 +393,107 @@ func TestPasswordResetConfirm_KeepsThePasswordWhenTheTokenCannotBeSpent(t *testi
 				t.Errorf("refresh with the old session: expected 200, got %d", rec.Code)
 			}
 		})
+	}
+}
+
+func TestPasswordResetCheck_UsableTokenGivesTheEmailAndStaysUsable(t *testing.T) {
+	useMinPasswordCost(t)
+	a, _, _, resetStore, _ := newTestAuthWithReset()
+	user := registerUser(t, a, "larry@example.com", "strongpassword123", "Larry").User
+	token := saveResetToken(t, resetStore, user)
+
+	for range 2 {
+		rec := postReset(a, "check", `{"token":"`+token+`"}`)
+		if rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != `{"email":"larry@example.com"}` {
+			t.Fatalf("expected 200 with only the email, got %d: %s", rec.Code, rec.Body.String())
+		}
+	}
+
+	if rec := postReset(a, "confirm", `{"token":"`+token+`","password":"newstrongpassword456"}`); rec.Code != http.StatusOK {
+		t.Errorf("confirm after the checks: expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestPasswordReset_CheckAndConfirmRejectTheSameTokens(t *testing.T) {
+	useMinPasswordCost(t)
+	a, _, _, resetStore, _ := newTestAuthWithReset()
+	user := registerUser(t, a, "larry@example.com", "strongpassword123", "Larry").User
+
+	used := saveResetToken(t, resetStore, user)
+	if err := resetStore.MarkResetTokenUsed(context.Background(), hashToken(used)); err != nil {
+		t.Fatalf("mark token used: %v", err)
+	}
+	err := resetStore.CreateResetToken(context.Background(), ResetToken{
+		TokenHash: hashToken("expired-token"),
+		UserID:    user.ID,
+		ExpiresAt: time.Now().Add(-time.Second),
+	})
+	if err != nil {
+		t.Fatalf("save reset token: %v", err)
+	}
+
+	tests := []struct {
+		name  string
+		token string
+		want  string
+	}{
+		{"unknown", "no-such-token", "invalid_token"},
+		{"used", used, "token_used"},
+		{"expired", "expired-token", "token_expired"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, action := range []string{"check", "confirm"} {
+				rec := postReset(a, action, `{"token":"`+tt.token+`","password":"newstrongpassword456"}`)
+				if rec.Code != http.StatusGone || errorCode(rec) != tt.want {
+					t.Errorf("%s: expected 410 %s, got %d: %s", action, tt.want, rec.Code, rec.Body.String())
+				}
+			}
+		})
+	}
+}
+
+func TestPasswordResetCheck_MissingUserOrFailingStore(t *testing.T) {
+	useMinPasswordCost(t)
+	down := errors.New("connection refused")
+
+	tests := []struct {
+		name     string
+		tokenErr error
+		userErr  error
+		code     int
+		want     string
+	}{
+		{"user is gone", nil, ErrUserNotFound, http.StatusGone, "invalid_token"},
+		{"user lookup fails", nil, down, http.StatusInternalServerError, "internal"},
+		{"token lookup fails", down, nil, http.StatusInternalServerError, "internal"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			a, users, _, resetStore, _ := newTestAuthWithReset()
+			user := registerUser(t, a, "larry@example.com", "strongpassword123", "Larry").User
+			token := saveResetToken(t, resetStore, user)
+			a.config.UserStore = &lookupErrUserStore{memoryUserStore: users, err: tt.userErr}
+			a.config.ResetTokenStore = &errResetTokenStore{memoryResetTokenStore: resetStore, getErr: tt.tokenErr}
+
+			rec := postReset(a, "check", `{"token":"`+token+`"}`)
+
+			if rec.Code != tt.code || errorCode(rec) != tt.want {
+				t.Errorf("expected %d %s, got %d: %s", tt.code, tt.want, rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestPasswordResetCheck_BadBody(t *testing.T) {
+	a, _, _, _, _ := newTestAuthWithReset()
+
+	if rec := postReset(a, "check", `{}`); rec.Code != http.StatusBadRequest || errorCode(rec) != "missing_fields" {
+		t.Errorf("missing token: expected 400 missing_fields, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := postReset(a, "check", `{`); rec.Code != http.StatusBadRequest || errorCode(rec) != "invalid_json" {
+		t.Errorf("invalid JSON: expected 400 invalid_json, got %d: %s", rec.Code, rec.Body.String())
 	}
 }

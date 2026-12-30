@@ -118,6 +118,40 @@ func redact(text, requested string) string {
 	return emailOrToken.ReplaceAllString(strings.ReplaceAll(text, requested, "[redacted]"), "[redacted]")
 }
 
+// handlePasswordResetCheck tells whether a reset token can still set a password, without spending it.
+func (a *Auth) handlePasswordResetCheck(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Token string `json:"token"`
+	}
+
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", "Invalid request body")
+		return
+	}
+
+	if req.Token == "" {
+		writeError(w, http.StatusBadRequest, "missing_fields", "Token is required")
+		return
+	}
+
+	stored, err := a.usableResetToken(r.Context(), req.Token)
+	if err != nil {
+		writeResetTokenError(w, err, "Failed to validate token")
+		return
+	}
+
+	user, err := a.config.UserStore.GetUserByID(r.Context(), stored.UserID)
+	if errors.Is(err, ErrUserNotFound) {
+		err = ErrResetTokenNotFound
+	}
+	if err != nil {
+		writeResetTokenError(w, err, "Failed to look up user")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]string{"email": user.Email})
+}
+
 func (a *Auth) handlePasswordResetConfirm(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Token    string `json:"token"`

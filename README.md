@@ -189,6 +189,10 @@ ResetUnknownEmail: func(ctx context.Context, email string) error {
 },
 ```
 
+Call `/auth/password-reset/check` when a person opens the link. It answers with the account's email if the token still works, and 410 if it doesn't, so a person with a dead link finds out before they type a password. It doesn't use up the token.
+
+Send the token in the JSON body of `check` and `confirm`. Never put it in a URL sent to the API, because servers and proxies write URLs to their logs.
+
 ## Endpoints
 
 | Method | Path | Description |
@@ -198,6 +202,7 @@ ResetUnknownEmail: func(ctx context.Context, email string) error {
 | POST | `/auth/refresh` | Exchange refresh token for new pair. Reads the refresh cookie in cookie mode |
 | POST | `/auth/logout` | Revoke refresh token. Also clears both cookies in cookie mode |
 | POST | `/auth/password-reset/request` | Email a reset link. Gives the same answer for every address |
+| POST | `/auth/password-reset/check` | Tell whether a reset token still works, and for which email. Doesn't use up the token |
 | POST | `/auth/password-reset/confirm` | Set a new password with the token from the link. Revokes all refresh tokens |
 
 ## Error format
