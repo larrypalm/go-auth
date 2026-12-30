@@ -1,7 +1,9 @@
 package goauth
 
 import (
+	"context"
 	"net/http"
+	"sync"
 	"time"
 )
 
@@ -29,6 +31,12 @@ type Config struct {
 	ResetTTL            time.Duration // how long reset tokens live (default 1 hour)
 	ResetCooldown       time.Duration // minimum time between reset emails per user (default 5 min)
 
+	// ResetUnknownEmail is called with the address of a password reset request when
+	// UserStore.GetUserByEmail returns ErrUserNotFound for it, for example to email that there is
+	// no account. Optional. It runs after the request has been answered. go-auth applies no
+	// cooldown to it, so the app has to limit how often it emails an address.
+	ResetUnknownEmail func(ctx context.Context, email string) error
+
 	// Optional — required only if email verification is used.
 	EmailVerificationTokenStore EmailVerificationTokenStore
 	EmailVerificationSender     EmailVerificationSender
@@ -43,6 +51,9 @@ type Config struct {
 type Auth struct {
 	config Config
 	csrf   *http.CrossOriginProtection
+
+	// background counts the password reset requests that are answered but still being worked on.
+	background sync.WaitGroup
 
 	// checkPassword is CheckPassword. Tests replace it to count the checks login runs.
 	checkPassword func(password, hash string) error
@@ -75,6 +86,13 @@ func New(cfg Config) *Auth {
 		csrf:          http.NewCrossOriginProtection(),
 		checkPassword: CheckPassword,
 	}
+}
+
+// Wait blocks until the work that password reset requests left running has finished. Call it after
+// http.Server.Shutdown, so the app doesn't exit before the last reset email is sent. Tests call it
+// before they check what was sent. Each request's work gets a context that ends after 30 seconds.
+func (a *Auth) Wait() {
+	a.background.Wait()
 }
 
 // Routes returns an http.Handler with all auth endpoints mounted.

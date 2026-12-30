@@ -4,11 +4,18 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"regexp"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 func postReset(a *Auth, action, body string) *httptest.ResponseRecorder {
@@ -36,6 +43,255 @@ func saveResetToken(t *testing.T, store ResetTokenStore, user User) string {
 		t.Fatalf("save reset token: %v", err)
 	}
 	return raw
+}
+
+type senderFunc func(ctx context.Context, email, token string) error
+
+func (f senderFunc) SendPasswordReset(ctx context.Context, email, token string) error {
+	return f(ctx, email, token)
+}
+
+// errResetTokenStore fails the calls that have an error set.
+type errResetTokenStore struct {
+	*memoryResetTokenStore
+	recentErr error
+	createErr error
+	markErr   error
+}
+
+func (s *errResetTokenStore) HasRecentResetToken(ctx context.Context, userID uuid.UUID, window time.Duration) (bool, error) {
+	if s.recentErr != nil {
+		return false, s.recentErr
+	}
+	return s.memoryResetTokenStore.HasRecentResetToken(ctx, userID, window)
+}
+
+func (s *errResetTokenStore) CreateResetToken(ctx context.Context, token ResetToken) error {
+	if s.createErr != nil {
+		return s.createErr
+	}
+	return s.memoryResetTokenStore.CreateResetToken(ctx, token)
+}
+
+func (s *errResetTokenStore) MarkResetTokenUsed(ctx context.Context, tokenHash string) error {
+	if s.markErr != nil {
+		return s.markErr
+	}
+	return s.memoryResetTokenStore.MarkResetTokenUsed(ctx, tokenHash)
+}
+
+// captureLog sends the standard logger's output to a buffer until the test ends.
+func captureLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var logs bytes.Buffer
+	saved := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(saved) })
+	return &logs
+}
+
+func TestPasswordResetRequest_AnswersWhileTheSenderIsStillBlocked(t *testing.T) {
+	useMinPasswordCost(t)
+	a, _, _, _, _ := newTestAuthWithReset()
+	registerUser(t, a, "larry@example.com", "strongpassword123", "Larry")
+
+	started, release := make(chan struct{}), make(chan struct{})
+	var sent, hasDeadline bool
+	var ctxErr error
+	a.config.PasswordResetSender = senderFunc(func(ctx context.Context, email, token string) error {
+		close(started)
+		<-release
+		ctxErr = ctx.Err()
+		_, hasDeadline = ctx.Deadline()
+		sent = true
+		return nil
+	})
+
+	answered := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		// net/http cancels the request's context when the handler returns.
+		ctx, cancel := context.WithCancel(context.Background())
+		req := httptest.NewRequest("POST", "/auth/password-reset/request", bytes.NewBufferString(`{"email":"larry@example.com"}`))
+		rec := httptest.NewRecorder()
+		a.Routes().ServeHTTP(rec, req.WithContext(ctx))
+		cancel()
+		answered <- rec
+	}()
+	<-started
+
+	select {
+	case rec := <-answered:
+		if rec.Code != http.StatusOK {
+			t.Errorf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+	case <-time.After(2 * time.Second):
+		close(release)
+		<-answered
+		t.Fatal("no answer after 2 seconds while the sender was blocked")
+	}
+
+	time.AfterFunc(50*time.Millisecond, func() { close(release) })
+	a.Wait()
+	if !sent {
+		t.Fatal("expected Wait to block until the sender finished")
+	}
+	if ctxErr != nil {
+		t.Errorf("expected the sender's context to outlive the request, got %v", ctxErr)
+	}
+	if !hasDeadline {
+		t.Error("expected the sender's context to have a deadline")
+	}
+}
+
+func TestPasswordResetRequest_ResetUnknownEmail(t *testing.T) {
+	useMinPasswordCost(t)
+
+	tests := []struct {
+		name        string
+		email       string
+		storeErr    error
+		wantUnknown []string
+		wantSends   int
+	}{
+		{name: "known address", email: "larry@example.com", wantSends: 1},
+		{name: "known address without a password", email: "oauth@example.com", wantSends: 1},
+		{name: "unknown address", email: " nobody@example.com ", wantUnknown: []string{"nobody@example.com"}},
+		{name: "failing store", email: "nobody@example.com", storeErr: errors.New("connection refused")},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			captureLog(t)
+			a, users, _, _, sender := newTestAuthWithReset()
+			registerUser(t, a, "larry@example.com", "strongpassword123", "Larry")
+			if _, err := users.CreateUser(context.Background(), "oauth@example.com", "", "Oona"); err != nil {
+				t.Fatalf("create user: %v", err)
+			}
+			a.config.UserStore = &lookupErrUserStore{memoryUserStore: users, err: tt.storeErr}
+			var unknown []string
+			a.config.ResetUnknownEmail = func(ctx context.Context, email string) error {
+				unknown = append(unknown, email)
+				return nil
+			}
+
+			rec := postReset(a, "request", `{"email":"`+tt.email+`"}`)
+			a.Wait()
+
+			want := `{"message":"If an account with that email exists, a reset link has been sent."}`
+			if rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != want {
+				t.Errorf("expected 200 %s, got %d %s", want, rec.Code, rec.Body.String())
+			}
+			if !slices.Equal(unknown, tt.wantUnknown) {
+				t.Errorf("expected the callback for %q, got %q", tt.wantUnknown, unknown)
+			}
+			if sender.sendCount() != tt.wantSends {
+				t.Errorf("expected %d reset emails, got %d", tt.wantSends, sender.sendCount())
+			}
+		})
+	}
+}
+
+func TestPasswordResetRequest_UnknownEmailWithoutCallbackLogsNothing(t *testing.T) {
+	logs := captureLog(t)
+	a, _, _, _, _ := newTestAuthWithReset()
+
+	postReset(a, "request", `{"email":"nobody@example.com"}`)
+	a.Wait()
+
+	if logs.Len() != 0 {
+		t.Errorf("expected no log lines, got %s", logs)
+	}
+}
+
+func TestPasswordResetRequest_LogsAFailureOnceWithoutTheAddressOrTheToken(t *testing.T) {
+	useMinPasswordCost(t)
+	const known, unknown = "larry@example.com", "nobody@example.com"
+	quoting := func(text string) error { return errors.New("connection refused for " + text) }
+
+	tests := []struct {
+		name     string
+		email    string
+		setup    func(a *Auth, users *memoryUserStore, resets *memoryResetTokenStore)
+		wantUser bool
+	}{
+		{"user lookup", known, func(a *Auth, users *memoryUserStore, _ *memoryResetTokenStore) {
+			a.config.UserStore = &lookupErrUserStore{memoryUserStore: users, err: quoting("(email)=(" + known + ")")}
+		}, false},
+		{"cooldown", known, func(a *Auth, _ *memoryUserStore, resets *memoryResetTokenStore) {
+			a.config.ResetTokenStore = &errResetTokenStore{memoryResetTokenStore: resets, recentErr: quoting(known)}
+		}, true},
+		{"saving the token", known, func(a *Auth, _ *memoryUserStore, resets *memoryResetTokenStore) {
+			a.config.ResetTokenStore = &errResetTokenStore{memoryResetTokenStore: resets, createErr: quoting(known)}
+		}, true},
+		{"sender", known, func(a *Auth, _ *memoryUserStore, _ *memoryResetTokenStore) {
+			a.config.PasswordResetSender = senderFunc(func(_ context.Context, email, token string) error {
+				return quoting(`<LARRY@Example.com>, "https://mail.test/send?to=larry%40example.com&link=https://app.test/#` + token + `"`)
+			})
+		}, true},
+		{"callback", unknown, func(a *Auth, _ *memoryUserStore, _ *memoryResetTokenStore) {
+			a.config.ResetUnknownEmail = func(_ context.Context, email string) error { return quoting(email) }
+		}, false},
+		{"callback with something else than an address", "my secret password", func(a *Auth, _ *memoryUserStore, _ *memoryResetTokenStore) {
+			a.config.ResetUnknownEmail = func(_ context.Context, email string) error { return quoting(email) }
+		}, false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			logs := captureLog(t)
+			a, users, _, resets, _ := newTestAuthWithReset()
+			user := registerUser(t, a, known, "strongpassword123", "Larry").User
+			tt.setup(a, users, resets)
+
+			rec := postReset(a, "request", `{"email":"`+tt.email+`"}`)
+			a.Wait()
+
+			if rec.Code != http.StatusOK {
+				t.Errorf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+			}
+			got := logs.String()
+			if strings.Count(got, "\n") != 1 || !strings.Contains(got, "connection refused") {
+				t.Errorf("expected one log line with the error, got %q", got)
+			}
+			if strings.Contains(got, user.ID.String()) != tt.wantUser {
+				t.Errorf("expected the user ID in the log: %v, got %q", tt.wantUser, got)
+			}
+			assertNoAddressOrToken(t, got, tt.email)
+		})
+	}
+}
+
+func assertNoAddressOrToken(t *testing.T, logs, email string) {
+	t.Helper()
+	lower := strings.ToLower(logs)
+	if strings.Contains(lower, email) || strings.Contains(lower, url.QueryEscape(email)) {
+		t.Errorf("expected no address in the log, got %q", logs)
+	}
+	if regexp.MustCompile(`[0-9a-f]{64}`).MatchString(lower) {
+		t.Errorf("expected no token in the log, got %q", logs)
+	}
+}
+
+func TestPasswordResetRequest_PanickingSenderIsLogged(t *testing.T) {
+	useMinPasswordCost(t)
+	logs := captureLog(t)
+	a, _, _, _, _ := newTestAuthWithReset()
+	registerUser(t, a, "larry@example.com", "strongpassword123", "Larry")
+	a.config.PasswordResetSender = senderFunc(func(_ context.Context, email, token string) error {
+		panic("no template for " + email + " and " + token)
+	})
+
+	rec := postReset(a, "request", `{"email":"larry@example.com"}`)
+	a.Wait()
+
+	if rec.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	got := logs.String()
+	if strings.Count(got, "panicked: no template for") != 1 || !strings.Contains(got, "password_reset_test.go") {
+		t.Errorf("expected the panic and its stack in the log once, got %q", got)
+	}
+	assertNoAddressOrToken(t, got, "larry@example.com")
 }
 
 // raceResetTokenStore holds each GetResetToken result until two requests have read the token,
@@ -96,17 +352,6 @@ func TestPasswordResetConfirm_SameTokenTwiceAtOnceSavesOnePassword(t *testing.T)
 	}
 }
 
-// markErrResetTokenStore fails every mark, as when another confirm spent the token
-// between this one's read and its mark.
-type markErrResetTokenStore struct {
-	*memoryResetTokenStore
-	err error
-}
-
-func (s *markErrResetTokenStore) MarkResetTokenUsed(ctx context.Context, tokenHash string) error {
-	return s.err
-}
-
 func TestPasswordResetConfirm_KeepsThePasswordWhenTheTokenCannotBeSpent(t *testing.T) {
 	useMinPasswordCost(t)
 
@@ -124,7 +369,7 @@ func TestPasswordResetConfirm_KeepsThePasswordWhenTheTokenCannotBeSpent(t *testi
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			a, _, _, resetStore, _ := newTestAuthWithReset()
-			a.config.ResetTokenStore = &markErrResetTokenStore{memoryResetTokenStore: resetStore, err: tt.err}
+			a.config.ResetTokenStore = &errResetTokenStore{memoryResetTokenStore: resetStore, markErr: tt.err}
 			regResp := registerUser(t, a, "larry@example.com", "strongpassword123", "Larry")
 			token := saveResetToken(t, resetStore, regResp.User)
 

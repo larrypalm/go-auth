@@ -894,6 +894,13 @@ func (s *lookupErrUserStore) GetUserByID(ctx context.Context, id uuid.UUID) (Use
 	return s.memoryUserStore.GetUserByID(ctx, id)
 }
 
+func (s *lookupErrUserStore) GetUserByEmail(ctx context.Context, email string) (User, error) {
+	if s.err != nil {
+		return User{}, s.err
+	}
+	return s.memoryUserStore.GetUserByEmail(ctx, email)
+}
+
 func TestRefresh_UserLookup(t *testing.T) {
 	userStore := &lookupErrUserStore{memoryUserStore: &memoryUserStore{}}
 	a := New(Config{
@@ -1040,6 +1047,7 @@ func TestPasswordResetRequest_Success(t *testing.T) {
 	}
 
 	// Sender should have been called with the user's email.
+	a.Wait()
 	if sender.sendCount() != 1 {
 		t.Fatalf("expected 1 send, got %d", sender.sendCount())
 	}
@@ -1063,6 +1071,7 @@ func TestPasswordResetRequest_NonexistentEmail(t *testing.T) {
 	}
 
 	// No email should have been sent.
+	a.Wait()
 	if sender.sendCount() != 0 {
 		t.Errorf("expected 0 sends for nonexistent email, got %d", sender.sendCount())
 	}
@@ -1097,6 +1106,7 @@ func TestPasswordResetRequest_RateLimited(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("first request: expected 200, got %d", rec.Code)
 	}
+	a.Wait()
 	if sender.sendCount() != 1 {
 		t.Fatalf("first request: expected 1 send, got %d", sender.sendCount())
 	}
@@ -1110,6 +1120,7 @@ func TestPasswordResetRequest_RateLimited(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("second request: expected 200, got %d", rec.Code)
 	}
+	a.Wait()
 	if sender.sendCount() != 1 {
 		t.Errorf("second request: expected still 1 send (rate limited), got %d", sender.sendCount())
 	}
@@ -1128,6 +1139,7 @@ func TestPasswordResetConfirm_Success(t *testing.T) {
 	rec := httptest.NewRecorder()
 	a.Routes().ServeHTTP(rec, req)
 
+	a.Wait()
 	rawToken := sender.lastToken()
 
 	// Confirm reset with new password.
@@ -1200,6 +1212,7 @@ func TestPasswordResetConfirm_TokenReuse(t *testing.T) {
 	rec := httptest.NewRecorder()
 	a.Routes().ServeHTTP(rec, req)
 
+	a.Wait()
 	rawToken := sender.lastToken()
 
 	// First confirm — should succeed.

@@ -4,10 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log"
 	"net/http"
+	"regexp"
+	"runtime/debug"
 	"strings"
 	"time"
 )
+
+// resetRequestTimeout limits the background work of one password reset request.
+const resetRequestTimeout = 30 * time.Second
 
 func (a *Auth) handlePasswordResetRequest(w http.ResponseWriter, r *http.Request) {
 	var req struct {
@@ -25,52 +32,90 @@ func (a *Auth) handlePasswordResetRequest(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// Always return the same response to prevent email enumeration.
-	okResponse := map[string]string{
+	// Answer before looking anything up, so neither the answer nor its timing tells whether the
+	// address has an account.
+	writeJSON(w, http.StatusOK, map[string]string{
 		"message": "If an account with that email exists, a reset link has been sent.",
-	}
+	})
 
-	// Look up user — if not found, return success silently.
-	user, err := a.config.UserStore.GetUserByEmail(r.Context(), req.Email)
+	ctx := context.WithoutCancel(r.Context())
+	a.background.Go(func() { a.runPasswordResetRequest(ctx, req.Email) })
+}
+
+// runPasswordResetRequest does the work behind an answered request and logs what went wrong.
+// It recovers a panic, because net/http does that only on the request's own goroutine.
+func (a *Auth) runPasswordResetRequest(ctx context.Context, email string) {
+	defer func() {
+		if v := recover(); v != nil {
+			log.Printf("goauth: password reset request panicked: %s\n%s", redact(fmt.Sprint(v), email), debug.Stack())
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(ctx, resetRequestTimeout)
+	defer cancel()
+	if err := a.sendPasswordReset(ctx, email); err != nil {
+		log.Printf("goauth: password reset request failed: %s", redact(err.Error(), email))
+	}
+}
+
+// sendPasswordReset emails a reset link to the user with this address, unless they got one within
+// the cooldown. An address without a user goes to Config.ResetUnknownEmail.
+func (a *Auth) sendPasswordReset(ctx context.Context, email string) error {
+	user, err := a.config.UserStore.GetUserByEmail(ctx, email)
+	if errors.Is(err, ErrUserNotFound) {
+		if a.config.ResetUnknownEmail == nil {
+			return nil
+		}
+		if err := a.config.ResetUnknownEmail(ctx, email); err != nil {
+			return fmt.Errorf("unknown email callback: %w", err)
+		}
+		return nil
+	}
 	if err != nil {
-		writeJSON(w, http.StatusOK, okResponse)
-		return
+		return fmt.Errorf("look up user: %w", err)
 	}
 
 	// Rate limit: check for recent unused token.
-	recent, err := a.config.ResetTokenStore.HasRecentResetToken(r.Context(), user.ID, a.config.ResetCooldown)
+	recent, err := a.config.ResetTokenStore.HasRecentResetToken(ctx, user.ID, a.config.ResetCooldown)
 	if err != nil {
-		writeJSON(w, http.StatusOK, okResponse)
-		return
+		return fmt.Errorf("check cooldown for user %s: %w", user.ID, err)
 	}
 	if recent {
-		writeJSON(w, http.StatusOK, okResponse)
-		return
+		return nil
 	}
 
 	// Generate token — same pattern as refresh tokens.
 	raw, hash, err := generateRefreshToken()
 	if err != nil {
-		writeJSON(w, http.StatusOK, okResponse)
-		return
+		return fmt.Errorf("generate token for user %s: %w", user.ID, err)
 	}
 
 	// Store hashed token.
-	err = a.config.ResetTokenStore.CreateResetToken(r.Context(), ResetToken{
+	err = a.config.ResetTokenStore.CreateResetToken(ctx, ResetToken{
 		TokenHash: hash,
 		UserID:    user.ID,
 		ExpiresAt: time.Now().Add(a.config.ResetTTL),
 		CreatedAt: time.Now(),
 	})
 	if err != nil {
-		writeJSON(w, http.StatusOK, okResponse)
-		return
+		return fmt.Errorf("save token for user %s: %w", user.ID, err)
 	}
 
 	// Send email with raw token.
-	_ = a.config.PasswordResetSender.SendPasswordReset(r.Context(), user.Email, raw)
+	if err := a.config.PasswordResetSender.SendPasswordReset(ctx, user.Email, raw); err != nil {
+		return fmt.Errorf("send email to user %s: %w", user.ID, err)
+	}
+	return nil
+}
 
-	writeJSON(w, http.StatusOK, okResponse)
+// emailOrToken matches an email address, also one escaped for a URL, and a token or its hash.
+var emailOrToken = regexp.MustCompile(`[^\s"<>()=&?/:,;]+(?:@|%40)[^\s"<>()=&?/:,;]+|[0-9a-f]{64}`)
+
+// redact takes the requested address, and any other address or token, out of an error's text before
+// it's logged. A store's or a mail service's error often quotes the address it failed on, and the
+// requested one can be anything a person typed.
+func redact(text, requested string) string {
+	return emailOrToken.ReplaceAllString(strings.ReplaceAll(text, requested, "[redacted]"), "[redacted]")
 }
 
 func (a *Auth) handlePasswordResetConfirm(w http.ResponseWriter, r *http.Request) {

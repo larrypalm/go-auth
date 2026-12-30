@@ -137,7 +137,9 @@ paths:
       summary: Request a password reset
       description: >
         Sends a password reset email if the address is registered.
-        Always returns 200 regardless of whether the email exists (anti-enumeration).
+        Returns the same 200 for every address, before the address is looked up, so neither the
+        answer nor its timing tells whether the address has an account. A failure after that
+        is logged on the server and doesn't change the answer.
         Rate limited: one reset email per address every 5 minutes.
       operationId: requestPasswordReset
       tags: [Auth]
@@ -150,8 +152,8 @@ paths:
       responses:
         "200":
           description: >
-            Reset email sent (or silently ignored if email not found).
-            Response is always the same to prevent email enumeration.
+            Request accepted. The response is the same for every address to prevent
+            email enumeration.
           content:
             application/json:
               schema:
