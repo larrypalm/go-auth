@@ -137,7 +137,9 @@ paths:
       summary: Request a password reset
       description: >
         Sends a password reset email if the address is registered.
-        Always returns 200 regardless of whether the email exists (anti-enumeration).
+        Returns the same 200 for every address, before the address is looked up, so neither the
+        answer nor its timing tells whether the address has an account. A failure after that
+        is logged on the server and doesn't change the answer.
         Rate limited: one reset email per address every 5 minutes.
       operationId: requestPasswordReset
       tags: [Auth]
@@ -150,14 +152,57 @@ paths:
       responses:
         "200":
           description: >
-            Reset email sent (or silently ignored if email not found).
-            Response is always the same to prevent email enumeration.
+            Request accepted. The response is the same for every address to prevent
+            email enumeration.
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/PasswordResetRequestResponse"
         "400":
           description: Missing email field
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /auth/password-reset/check:
+    post:
+      summary: Check a password reset token
+      description: >
+        Tells whether the token from the email link can still set a password, and for which
+        account, so an app can show a dead link before the user types a password.
+        Changes nothing. The token stays usable.
+      operationId: checkPasswordReset
+      tags: [Auth]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PasswordResetCheck"
+      responses:
+        "200":
+          description: Token can be used
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PasswordResetCheckResponse"
+        "400":
+          description: Missing token or invalid JSON
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "410":
+          description: >
+            The token can't be used. The error code is token_used, token_expired or
+            invalid_token. invalid_token also covers a token whose account is gone.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: The store failed. The token may still be usable, so the client can try again.
           content:
             application/json:
               schema:
@@ -344,6 +389,23 @@ components:
         message:
           type: string
           example: "If an account with that email exists, a reset link has been sent."
+
+    PasswordResetCheck:
+      type: object
+      required: [token]
+      properties:
+        token:
+          type: string
+          description: Raw reset token from the email link
+
+    PasswordResetCheckResponse:
+      type: object
+      required: [email]
+      properties:
+        email:
+          type: string
+          format: email
+          description: Email of the account the token belongs to
 
     PasswordResetConfirm:
       type: object

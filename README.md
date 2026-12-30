@@ -143,6 +143,56 @@ func TestMain(m *testing.M) {
 
 It changes `HashPassword` and the hash that login compares against for an unknown email, so an unknown email still takes as long as a wrong password. It's safe to call at any time, also after `New` and while other tests run. It can't be turned off. Hashes made at either cost still verify, because bcrypt reads the cost from the hash.
 
+### 5. Password reset
+
+go-auth mounts the password reset endpoints when `Config` has a `ResetTokenStore` and a `PasswordResetSender`:
+
+```go
+type ResetTokenStore interface {
+    CreateResetToken(ctx context.Context, token goauth.ResetToken) error
+    GetResetToken(ctx context.Context, tokenHash string) (goauth.ResetToken, error)
+    // Marks the token only if it is still unused, in one atomic step.
+    // Returns goauth.ErrResetTokenUsed when no unused token matched.
+    MarkResetTokenUsed(ctx context.Context, tokenHash string) error
+    HasRecentResetToken(ctx context.Context, userID uuid.UUID, window time.Duration) (bool, error)
+}
+
+type PasswordResetSender interface {
+    SendPasswordReset(ctx context.Context, email string, token string) error
+}
+```
+
+`GetResetToken` returns `goauth.ErrResetTokenNotFound` when there is no such token. `MarkResetTokenUsed` is what makes a link work once, also for two requests at the same moment. In SQL:
+
+```sql
+UPDATE reset_tokens SET used_at = now()
+WHERE token_hash = $1 AND used_at IS NULL;
+-- no rows affected: return goauth.ErrResetTokenUsed
+```
+
+A store written for v0.5.1 or earlier still compiles, so check that its `MarkResetTokenUsed` has the `used_at IS NULL` condition. Confirm spends the token before it saves the password. If the save fails, the person has to ask for a new link.
+
+`/auth/password-reset/request` gives the same answer for every address, and it answers before it looks the address up. Neither the answer nor its timing tells whether the address has an account. The lookup and the email run in the background, with a context that outlives the request and ends after 30 seconds. go-auth logs an error or a panic there with the standard `log` package and removes email addresses and tokens from the text.
+
+Call `Wait` after `http.Server.Shutdown`, so the app doesn't exit before the last email is sent. In tests, call it before you check what was sent.
+
+```go
+server.Shutdown(ctx)
+auth.Wait()
+```
+
+Set `ResetUnknownEmail` if you want to email a person who asks for a link to an address without an account. It runs in the background when `GetUserByEmail` returns `goauth.ErrUserNotFound`. go-auth applies no cooldown to it, so limit how often you email an address.
+
+```go
+ResetUnknownEmail: func(ctx context.Context, email string) error {
+    return sendNoAccountEmail(ctx, email)
+},
+```
+
+Call `/auth/password-reset/check` when a person opens the link. It answers with the account's email if the token still works, and 410 if it doesn't, so a person with a dead link finds out before they type a password. It doesn't use up the token.
+
+Send the token in the JSON body of `check` and `confirm`. Never put it in a URL sent to the API, because servers and proxies write URLs to their logs.
+
 ## Endpoints
 
 | Method | Path | Description |
@@ -151,6 +201,9 @@ It changes `HashPassword` and the hash that login compares against for an unknow
 | POST | `/auth/login` | Authenticate, returns token pair |
 | POST | `/auth/refresh` | Exchange refresh token for new pair. Reads the refresh cookie in cookie mode |
 | POST | `/auth/logout` | Revoke refresh token. Also clears both cookies in cookie mode |
+| POST | `/auth/password-reset/request` | Email a reset link. Gives the same answer for every address |
+| POST | `/auth/password-reset/check` | Tell whether a reset token still works, and for which email. Doesn't use up the token |
+| POST | `/auth/password-reset/confirm` | Set a new password with the token from the link. Revokes all refresh tokens |
 
 ## Error format
 
